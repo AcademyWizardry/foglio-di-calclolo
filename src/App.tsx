@@ -3,7 +3,7 @@ import { CalendarClock, Download, ArrowRight, X, Sun, Moon, LogIn, LogOut, Bankn
 import { db, auth, googleProvider } from './lib/firebase';
 import Stipendio from './Stipendio';
 import { signInWithPopup, onAuthStateChanged, User, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, runTransaction } from 'firebase/firestore';
 
 interface DayEntry {
   day: number;
@@ -163,6 +163,13 @@ export default function App() {
   const [entries, setEntries] = useState<DayEntry[]>([]);
   const [firstDay, setFirstDay] = useState<number>(1);
   const [isLoaded, setIsLoaded] = useState(false);
+  const [loadedDataKey, setLoadedDataKey] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [retryLoad, setRetryLoad] = useState(0);
+  const [retrySave, setRetrySave] = useState(0);
+  const lastLoadedSnapshotRef = useRef<string>('');
+  const needsCloudSyncRef = useRef(false);
   const [showEndMonthActions, setShowEndMonthActions] = useState(false);
   const [userName, setUserName] = useState<string>(() => {
     return localStorage.getItem('timesheet-user-name') || '';
@@ -245,114 +252,148 @@ export default function App() {
 
   useEffect(() => {
     if (!isAuthLoaded) return;
-    
-    localStorage.setItem('timesheet-current-month', currentMonth);
-    
-    let daysInMonth = 31;
-    let autoFirstDay = 1;
-    if (currentMonth) {
-      const [y, m] = currentMonth.split('-');
-      
-      const monthDaysMap: Record<string, number> = {
-        '01': 31,
-        '02': 28,
-        '03': 31,
-        '04': 30,
-        '05': 31,
-        '06': 30,
-        '07': 31,
-        '08': 31,
-        '09': 30,
-        '10': 31,
-        '11': 30,
-        '12': 31
-      };
-      
-      daysInMonth = monthDaysMap[m] || 31;
-      
-      const firstDate = new Date(parseInt(y), parseInt(m) - 1, 1);
-      autoFirstDay = firstDate.getDay();
-    }
 
-    const loadData = async () => {
-      if (user) {
-        try {
-          const timesheetRef = doc(db, 'timesheets', `${user.uid}_${currentMonth}`);
-          const snap = await getDoc(timesheetRef);
-          if (snap.exists()) {
-            const data = snap.data();
-            const rawEntries = data.entries || [];
-            setEntries(adjustEntriesToMonthLength(rawEntries, daysInMonth));
-            setFirstDay(data.firstDay !== undefined ? data.firstDay : autoFirstDay);
-          } else {
-            const savedEntries = localStorage.getItem(`${STORAGE_KEY}-${currentMonth}`);
-            const savedFirstDay = localStorage.getItem(`${STORAGE_KEY_FIRST_DAY}-${currentMonth}`);
-            const initialEntries = savedEntries ? adjustEntriesToMonthLength(JSON.parse(savedEntries), daysInMonth) : generateDefaultEntries(daysInMonth);
-            const initialFirstDay = savedFirstDay ? parseInt(savedFirstDay, 10) : autoFirstDay;
-            
-            setEntries(initialEntries);
-            setFirstDay(initialFirstDay);
-            
-            await setDoc(timesheetRef, {
-              userId: user.uid,
-              month: currentMonth,
-              firstDay: initialFirstDay,
-              entries: initialEntries,
-              updatedAt: new Date()
-            });
-          }
-        } catch (e) {
-          console.error("Error loading timesheet", e);
-          setEntries(generateDefaultEntries(daysInMonth));
-          setFirstDay(autoFirstDay);
-        }
-      } else {
-        const savedEntries = localStorage.getItem(`${STORAGE_KEY}-${currentMonth}`);
-        if (savedEntries) {
-          try {
-            setEntries(adjustEntriesToMonthLength(JSON.parse(savedEntries), daysInMonth));
-          } catch (e) {
-            setEntries(generateDefaultEntries(daysInMonth));
-          }
-        } else {
-          setEntries(generateDefaultEntries(daysInMonth));
-        }
+    const dataKey = (user ? user.uid : 'local') + '_' + currentMonth;
+    setIsLoaded(false);
+    setLoadedDataKey(null);
+    setLoadError(null);
+    setSaveError(null);
+    needsCloudSyncRef.current = false;
 
-        const savedFirstDay = localStorage.getItem(`${STORAGE_KEY_FIRST_DAY}-${currentMonth}`);
-        if (savedFirstDay) {
-          setFirstDay(parseInt(savedFirstDay, 10));
-        } else {
-          setFirstDay(autoFirstDay);
-        }
+    const parts = currentMonth.split('-');
+    const year = Number(parts[0]);
+    const month = Number(parts[1]);
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const autoFirstDay = new Date(year, month - 1, 1).getDay();
+    const entriesKey = STORAGE_KEY + '-' + currentMonth;
+    const firstDayKey = STORAGE_KEY_FIRST_DAY + '-' + currentMonth;
+    const updatedAtKey = 'timesheet-updated-at-' + currentMonth;
+
+    const readLocalEntries = (): DayEntry[] | null => {
+      const raw = localStorage.getItem(entriesKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        throw new Error('La copia locale delle presenze non è valida.');
       }
-      setIsLoaded(true);
+      return adjustEntriesToMonthLength(parsed, daysInMonth);
     };
 
-    setIsLoaded(false);
-    loadData();
-  }, [currentMonth, user, isAuthLoaded]);
+    const loadData = async () => {
+      try {
+        let nextEntries: DayEntry[];
+        let nextFirstDay: number;
 
-  useEffect(() => {
-    if (isLoaded && entries.length > 0) {
-      localStorage.setItem(`${STORAGE_KEY}-${currentMonth}`, JSON.stringify(entries));
-      if (user) {
-        const timesheetRef = doc(db, 'timesheets', `${user.uid}_${currentMonth}`);
-        setDoc(timesheetRef, {
-          userId: user.uid,
-          month: currentMonth,
-          firstDay: firstDay,
-          entries: entries,
-          updatedAt: new Date()
-        }, { merge: true }).catch(console.error);
+        if (user) {
+          const timesheetRef = doc(db, 'timesheets', user.uid + '_' + currentMonth);
+          const snap = await getDoc(timesheetRef);
+          const localEntries = readLocalEntries();
+          const savedFirstDay = localStorage.getItem(firstDayKey);
+          const localFirstDay = savedFirstDay === null ? autoFirstDay : Number(savedFirstDay);
+
+          if (snap.exists()) {
+            const data = snap.data();
+            if (!Array.isArray(data.entries) || data.entries.length === 0) {
+              throw new Error('Il documento cloud esiste, ma le presenze non sono valide. Il salvataggio è bloccato per proteggere i dati.');
+            }
+            const cloudTime = data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+              ? data.updatedAt.toMillis()
+              : new Date(data.updatedAt || 0).getTime();
+            const localTime = Number(localStorage.getItem(updatedAtKey) || 0);
+            if (localEntries && localTime > cloudTime) {
+              nextEntries = localEntries;
+              nextFirstDay = localFirstDay;
+              needsCloudSyncRef.current = true;
+            } else {
+              nextEntries = adjustEntriesToMonthLength(data.entries, daysInMonth);
+              nextFirstDay = data.firstDay !== undefined ? data.firstDay : autoFirstDay;
+            }
+          } else {
+            nextEntries = localEntries || generateDefaultEntries(daysInMonth);
+            nextFirstDay = localFirstDay;
+            needsCloudSyncRef.current = true;
+          }
+        } else {
+          nextEntries = readLocalEntries() || generateDefaultEntries(daysInMonth);
+          const savedFirstDay = localStorage.getItem(firstDayKey);
+          nextFirstDay = savedFirstDay === null ? autoFirstDay : Number(savedFirstDay);
+        }
+
+        lastLoadedSnapshotRef.current = JSON.stringify({ entries: nextEntries, firstDay: nextFirstDay });
+        setEntries(nextEntries);
+        setFirstDay(nextFirstDay);
+        setLoadedDataKey(dataKey);
+        setIsLoaded(true);
+      } catch (error) {
+        console.error('Timesheet load failed; refusing to save defaults over existing data.', error);
+        setLoadError(error instanceof Error ? error.message : 'Errore durante il caricamento delle presenze.');
+        setIsLoaded(false);
+        setLoadedDataKey(null);
       }
-    }
-  }, [entries, currentMonth, isLoaded, user, firstDay]);
+    };
+
+    loadData();
+  }, [currentMonth, user, isAuthLoaded, retryLoad]);
 
   useEffect(() => {
-    if (isLoaded) {
-      localStorage.setItem(`${STORAGE_KEY_FIRST_DAY}-${currentMonth}`, firstDay.toString());
+    const expectedKey = (user ? user.uid : 'local') + '_' + currentMonth;
+    if (!isLoaded || loadedDataKey !== expectedKey || entries.length === 0) return;
+
+    const snapshot = JSON.stringify({ entries, firstDay });
+    const changed = snapshot !== lastLoadedSnapshotRef.current;
+    localStorage.setItem(STORAGE_KEY + '-' + currentMonth, JSON.stringify(entries));
+    localStorage.setItem(STORAGE_KEY_FIRST_DAY + '-' + currentMonth, String(firstDay));
+    if (changed || needsCloudSyncRef.current) {
+      localStorage.setItem('timesheet-updated-at-' + currentMonth, String(Date.now()));
     }
-  }, [firstDay, currentMonth, isLoaded]);
+    if (!user || (!changed && !needsCloudSyncRef.current)) return;
+
+    let cancelled = false;
+    const timeout = window.setTimeout(async () => {
+      const timesheetRef = doc(db, 'timesheets', user.uid + '_' + currentMonth);
+      try {
+        await runTransaction(db, async (transaction) => {
+          const snap = await transaction.get(timesheetRef);
+          const current = snap.exists() ? snap.data() : {};
+          const backups = Array.isArray(current.backups) ? [...current.backups] : [];
+          const oldEntries = current.entries;
+          const entriesChanged = Array.isArray(oldEntries) && JSON.stringify(oldEntries) !== JSON.stringify(entries);
+          const lastBackupTime = backups.length
+            ? new Date(backups[backups.length - 1].savedAt || 0).getTime()
+            : 0;
+          if (entriesChanged && Date.now() - lastBackupTime >= 5 * 60 * 1000) {
+            backups.push({ entries: oldEntries, firstDay: current.firstDay ?? firstDay, savedAt: new Date() });
+          }
+          transaction.set(timesheetRef, {
+            userId: user.uid,
+            month: currentMonth,
+            firstDay,
+            entries,
+            updatedAt: new Date(),
+            backups: backups.slice(-5)
+          }, { merge: true });
+        });
+        if (!cancelled) {
+          lastLoadedSnapshotRef.current = snapshot;
+          needsCloudSyncRef.current = false;
+          setSaveError(null);
+        }
+      } catch (error) {
+        console.error('Timesheet cloud save failed.', error);
+        if (!cancelled) setSaveError('Le modifiche sono conservate su questo dispositivo, ma non sono ancora sincronizzate con il cloud.');
+      }
+    }, 700);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [entries, firstDay, currentMonth, isLoaded, loadedDataKey, user, retrySave]);
+
+  useEffect(() => {
+    if (isLoaded && loadedDataKey === ((user ? user.uid : 'local') + '_' + currentMonth)) {
+      localStorage.setItem(STORAGE_KEY_FIRST_DAY + '-' + currentMonth, String(firstDay));
+    }
+  }, [firstDay, currentMonth, isLoaded, loadedDataKey, user]);
 
   const handleInputChange = (day: number, field: keyof Omit<DayEntry, 'day'>, value: string) => {
     const trimmed = value.trim();
@@ -484,6 +525,24 @@ export default function App() {
 
   const totalMonthlyMinutes = entries.reduce((acc, entry) => acc + calculateDayMinutes(entry), 0);
 
+  if (!isAuthLoaded || !isLoaded) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
+        <div className="max-w-lg w-full bg-white rounded-2xl shadow-sm border border-slate-200 p-6 text-center">
+          <h1 className="text-xl font-bold text-slate-800 mb-3">Foglio Presenze</h1>
+          {loadError ? (
+            <>
+              <p className="text-red-700 font-semibold mb-2">Impossibile caricare le presenze</p>
+              <p className="text-sm text-slate-600 mb-5">{loadError}</p>
+              <p className="text-sm text-slate-600 mb-5">Per proteggere i dati, il foglio non verrà svuotato né salvato finché il caricamento non sarà riuscito.</p>
+              <button onClick={() => setRetryLoad(v => v + 1)} className="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-lg font-semibold">Riprova caricamento</button>
+            </>
+          ) : <p className="text-slate-600">Caricamento delle presenze in corso…</p>}
+        </div>
+      </div>
+    );
+  }
+
   if (currentView === 'stipendio') {
     return <Stipendio onClose={() => { setCurrentView('presenze'); setHighlightTrattenuta(null); }} highlightId={highlightTrattenuta} currentMonth={currentMonth} />;
   }
@@ -491,6 +550,12 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 py-6 px-4 sm:px-6 lg:px-8 font-sans text-slate-900" id="timesheet-container">
       <div className="max-w-6xl mx-auto space-y-6">
+        {saveError && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-900 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <span className="text-sm">{saveError}</span>
+            <button onClick={() => setRetrySave(v => v + 1)} className="text-sm font-semibold underline">Riprova sincronizzazione</button>
+          </div>
+        )}
         
         {/* Header */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white p-5 sm:p-6 rounded-2xl shadow-sm border border-slate-200 gap-4">
